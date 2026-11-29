@@ -208,9 +208,10 @@ namespace RomCheckOMatic
             romBox = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(3, 5, 3, 3) };
             romBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Scan(); } };
             romBrowse = MakeButton("Browse...", (s, e) => Browse(romBox, "Choose the ROM Set Folder (the folder that holds this ROM set, one subfolder per system)"));
-            scanButton = MakeButton("Scan", (s, e) => Scan());
+            scanButton = MakeButton("Scan All", (s, e) => ScanButtonClicked());
             scanButton.Font = new Font(Font, FontStyle.Bold);
-            scanButton.MinimumSize = new Size(90, 0);
+            // Wide enough for its longest text, so the folder boxes don't change size as it changes.
+            scanButton.MinimumSize = new Size(Math.Max(90, TextRenderer.MeasureText("Scan Selected", scanButton.Font).Width + 24), 0);
 
             datBox = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(3, 5, 3, 3) };
             datBox.Leave += async (s, e) => { if (!busy && !SamePath(datBox.Text, settings.DatFolder)) await LoadDats(); };
@@ -311,7 +312,7 @@ namespace RomCheckOMatic
             Tips.Set(collectionBox, "Which ROM set to work on: No-Intro, Redump, MAME, TOSEC or your own.\nEach collection has its own folders and settings. \"New Collection...\" adds one.");
             Tips.Set(romBox, "The folder that holds this whole ROM set, with one subfolder per system\n(not a single system's folder). Press Enter to scan.");
             Tips.Set(romBrowse, "Choose the folder that holds this ROM set.");
-            Tips.Set(scanButton, "Checks every system against its DAT.\nNothing is changed by scanning. Click again to stop.");
+            Tips.Set(scanButton, "Checks every system against its DAT, or just the systems picked in the list\n(Ctrl-click or Shift-click to pick several). Pick \"All systems\" to scan them all.\nNothing is changed by scanning. Click again to stop.");
             Tips.Set(datBox, "The folder that holds this collection's DAT files, for every system.\nSubfolders are searched too, and the newest copy of each DAT is used.");
             Tips.Set(datBrowse, "Choose the folder that holds your DAT files.");
             Tips.Set(datButton, "Download, import, reload or show your DAT files,\nand rename system folders with their DAT dates.");
@@ -384,22 +385,76 @@ namespace RomCheckOMatic
         {
             split = new SplitContainer { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1, Padding = new Padding(6, 4, 6, 4) };
 
-            systemList = new BufferedListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false };
+            // Ctrl-click and Shift-click pick several systems, as in File Explorer.
+            systemList = new BufferedListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = true };
             systemList.Columns.Add("System", 260);
-            // A tick for systems with their own regions or ROM types (right-click a system to set them).
+            // Region, ROM or Region/ROM for systems with their own regions or ROM types (right-click a system to set them).
             systemList.Columns.Add("Overrides", 70, HorizontalAlignment.Center);
             systemList.Columns.Add("Have", 90, HorizontalAlignment.Right);
             systemList.Columns.Add("Missing", 60, HorizontalAlignment.Right);
             systemList.Columns.Add("Wrong Name", 90, HorizontalAlignment.Right);
             systemList.Columns.Add("Unneeded", 70, HorizontalAlignment.Right);
             systemList.Columns.Add("Problems", 65, HorizontalAlignment.Right);
-            systemList.SelectedIndexChanged += (s, e) => RefreshRows();
+            // "All systems" goes on its own: picking it unpicks the systems, and picking a system unpicks it.
+            bool picking = false;
+            systemList.ItemSelectionChanged += (s, e) =>
+            {
+                if (picking || !e.IsSelected) return;
+                picking = true;
+                try
+                {
+                    bool allRow = e.Item.Tag == null;
+                    foreach (ListViewItem item in systemList.SelectedItems.Cast<ListViewItem>().ToList())
+                        if (item != e.Item && (allRow || item.Tag == null)) item.Selected = false;
+                }
+                finally { picking = false; }
+            };
+            // Once the selection settles (a Shift-click changes many rows at once), the lists are shown for it.
+            bool refreshPending = false;
+            systemList.SelectedIndexChanged += (s, e) =>
+            {
+                if (refreshPending || filling) return;
+                refreshPending = true;
+                BeginInvoke((Action)(() => { refreshPending = false; RefreshRows(); }));
+            };
+            // Resting the mouse on a system's Overrides cell says how it differs from the collection's settings.
+            // (Shown by hand after a short pause: a tip whose text changes while the mouse is over the list doesn't appear.)
+            ListViewItem tipItem = null;
+            string cellText = null;
+            var cellTip = new ToolTip();
+            var cellTimer = new System.Windows.Forms.Timer { Interval = 600 };
+            cellTimer.Tick += (s, e) =>
+            {
+                cellTimer.Stop();
+                if (cellText == null || !Tips.Enabled) return;
+                var at = systemList.PointToClient(Cursor.Position);
+                cellTip.Show(cellText, systemList, at.X + 12, at.Y + 20, 30000);
+            };
+            systemList.MouseMove += (s, e) =>
+            {
+                // (HitTest names the first column wherever the mouse is in the row, so the cell is found by its own bounds.)
+                var row = systemList.GetItemAt(e.X, e.Y);
+                var item = row != null && row.SubItems.Count > 1 && row.SubItems[1].Text.Length > 0 && row.SubItems[1].Bounds.Contains(e.Location) ? row : null;
+                if (item == tipItem) return;
+                tipItem = item;
+                cellTimer.Stop();
+                cellTip.Hide(systemList);
+                cellText = item == null ? null : OverrideDifferences(item.Tag as SystemResult);
+                if (cellText != null) cellTimer.Start();
+            };
+            systemList.MouseLeave += (s, e) => { tipItem = null; cellText = null; cellTimer.Stop(); cellTip.Hide(systemList); };
+            systemList.MouseDown += (s, e) => { cellTimer.Stop(); cellTip.Hide(systemList); };
             systemList.MouseUp += (s, e) =>
             {
                 if (e.Button != MouseButtons.Right) return;
                 var hit = systemList.HitTest(e.Location);
                 if (hit.Item == null) return;
-                hit.Item.Selected = true;
+                // As in File Explorer: right-clicking a picked system keeps the others picked; any other row is picked alone.
+                if (!hit.Item.Selected)
+                {
+                    systemList.SelectedItems.Clear();
+                    hit.Item.Selected = true;
+                }
                 systemMenu.Show(systemList, e.Location);
             };
             split.Panel1.Controls.Add(systemList);
@@ -503,10 +558,10 @@ namespace RomCheckOMatic
 
             systemMenu = new ContextMenuStrip();
             var chooseItem = new ToolStripMenuItem("Choose DAT...", null, (s, e) => ChooseDat());
-            var rescanItem = new ToolStripMenuItem("Rescan", null, async (s, e) =>
+            var rescanItem = new ToolStripMenuItem("Rescan", null, (s, e) =>
             {
-                var sys = SelectedSystem();
-                if (sys != null) await Rescan(new[] { sys.Folder });
+                var picked = SelectedSystems();
+                if (picked.Count > 0) ScanSelected(picked);
             });
             var showItem = new ToolStripMenuItem("Show in Folder", null, (s, e) =>
             {
@@ -514,11 +569,7 @@ namespace RomCheckOMatic
                 if (sys != null) OpenFolder(sys.Folder);
             });
             var renameSep = new ToolStripSeparator();
-            var renameItem = new ToolStripMenuItem("Rename Folder with DAT Date", null, (s, e) =>
-            {
-                var sys = SelectedSystem();
-                RenameFolders(sys != null ? FoldersToRename(new[] { sys }) : FoldersToRename(results));
-            });
+            var renameItem = new ToolStripMenuItem("Rename Folder with DAT Date", null, (s, e) => RenameFolders(FoldersToRename(Scope())));
             var ownSep = new ToolStripSeparator();
             var ownRegionsItem = new ToolStripMenuItem("Region Overrides for This System...", null, (s, e) => EditSystemRegions(SelectedSystem()));
             var ownTypesItem = new ToolStripMenuItem("ROM Type Overrides for This System...", null, (s, e) => EditSystemTypes(SelectedSystem()));
@@ -533,14 +584,27 @@ namespace RomCheckOMatic
             systemMenu.Items.AddRange(new ToolStripItem[] { chooseItem, rescanItem, showItem, ownSep, ownRegionsItem, ownTypesItem, ownRemoveItem, renameSep, renameItem });
             systemMenu.Opening += (s, e) =>
             {
+                if (systemList.SelectedItems.Count == 0) { e.Cancel = true; return; }
+                var picked = SelectedSystems();
                 var sys = SelectedSystem();
-                bool all = sys == null;
-                if (all && systemList.SelectedItems.Count == 0) { e.Cancel = true; return; }
-                chooseItem.Visible = rescanItem.Visible = showItem.Visible = renameSep.Visible = !all;
+                bool all = picked.Count == 0, several = picked.Count > 1;
+                // Several systems: rescan them, or rename their folders. The rest is for one system at a time.
+                rescanItem.Visible = renameSep.Visible = !all;
+                rescanItem.Text = several ? "Rescan " + Plural(picked.Count, "Selected System") : "Rescan";
+                rescanItem.ToolTipText = several ? "Checks just these systems again, such as after copying files into their folders."
+                                                 : "Checks just this system again, such as after copying files into its folder.";
+                chooseItem.Visible = showItem.Visible = sys != null;
                 // A tick shows the system has its own setting rather than the collection's.
-                ownSep.Visible = ownRegionsItem.Visible = ownTypesItem.Visible = !all;
-                ownRemoveItem.Visible = !all && (sys.OwnRegions || sys.OwnTypes);
-                if (!all)
+                ownSep.Visible = ownRegionsItem.Visible = ownTypesItem.Visible = sys != null;
+                ownRemoveItem.Visible = sys != null && (sys.OwnRegions || sys.OwnTypes);
+                if (all || several)
+                {
+                    int n = FoldersToRename(Scope()).Count;
+                    renameItem.Text = n == 0 ? (all ? "All Folders Already Show Their DAT Dates" : "These Folders Already Show Their DAT Dates")
+                                    : "Rename " + Plural(n, "Folder") + " with DAT Dates...";
+                    renameItem.Enabled = !busy && n > 0;
+                }
+                if (sys != null)
                 {
                     ownRegionsItem.Checked = sys.OwnRegions;
                     ownTypesItem.Checked = sys.OwnTypes;
@@ -551,15 +615,6 @@ namespace RomCheckOMatic
                     ownRemoveItem.ToolTipText = "Goes back to the collection's " +
                         (sys.OwnRegions && sys.OwnTypes ? "regions and ROM types" : sys.OwnRegions ? "regions" : "ROM types") +
                         " for this system, and checks it again. You're asked first.";
-                }
-                if (all)
-                {
-                    int n = FoldersToRename(results).Count;
-                    renameItem.Text = n == 0 ? "All Folders Already Show Their DAT Dates" : "Rename " + Plural(n, "Folder") + " with DAT Dates...";
-                    renameItem.Enabled = !busy && n > 0;
-                }
-                else
-                {
                     string target = DatFolderName(sys);
                     renameItem.Text = target == null ? "Rename Folder with DAT Date (no DAT found)"
                                     : target == sys.FolderName ? "Folder Already Shows the DAT Date"
@@ -631,7 +686,7 @@ namespace RomCheckOMatic
             };
             themeMenu.Items.Add(keepItem);
             const string keepTip = "Ticked: each scan's results are saved, and shown when the app opens (or you pick the collection)\n" +
-                                   "without scanning, with the date of the scan. Press Scan to check again. Fixing, deleting or\n" +
+                                   "without scanning, with the date of the scan. Press Scan All to check again. Fixing, deleting or\n" +
                                    "adding ROMs scans again first, so the app acts on what's there now.\n" +
                                    "Unticked: nothing is saved (saved results are deleted), and the lists are empty until you scan.";
             var recycleItem = new ToolStripMenuItem("Delete to the Recycle Bin");
@@ -1084,7 +1139,7 @@ namespace RomCheckOMatic
         {
             busy = on;
             Awake.Set(on && settings.KeepAwake);
-            scanButton.Text = on ? "Stop" : "Scan";
+            UpdateScanButton();
             foreach (Control c in new Control[] { romBox, datBox, dlBox, cueBox, romBrowse, datBrowse, dlBrowse, cueBrowse, datButton, oneGameBox, typesButton, fixButton, deleteButton, addButton, keepPacksBox, exportButton })
                 c.Enabled = !on;
             regionButton.Enabled = !on;
@@ -1257,13 +1312,75 @@ namespace RomCheckOMatic
             bool has = own != null && own.HasRegions;
             string order = has ? own.RegionPriority : settings.Regions;
             string ignored = has ? string.Join(", ", own.IgnoredRegions) : settings.IgnoredRegions;
-            using (var d = new RegionForm(order, ignored, sys.FolderName, has))
+            using (var d = new RegionForm(order, ignored, sys.FolderName, has, settings.Regions, settings.IgnoredRegions))
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
-                if (d.UseCollection) settings.SetSystemRegions(sys.Dat.Name, null, null);
+                // The same as the collection's: no override is kept, so the Overrides column only shows real differences.
+                bool same = !d.UseCollection &&
+                            Preference.SameOrder(Preference.FullOrder(d.Order), Preference.FullOrder(settings.Regions)) &&
+                            Settings.RegionSet(d.Ignored).SetEquals(Settings.RegionSet(settings.IgnoredRegions));
+                if (d.UseCollection || same) settings.SetSystemRegions(sys.Dat.Name, null, null);
                 else settings.SetSystemRegions(sys.Dat.Name, d.Order, d.Ignored);
+                if (same && has) statusLabel.Text = sys.FolderName + "'s regions are the same as the collection's, so it no longer has a region override";
             }
             var unused = Rescan(new[] { sys.Folder });
+        }
+
+        // How a system's overrides differ from the collection's settings, for the tip on its Overrides cell.
+        string OverrideDifferences(SystemResult sys)
+        {
+            if (sys == null || sys.Dat == null) return null;
+            SystemOverride own;
+            if (!settings.SystemOverrides().TryGetValue(sys.Dat.Name, out own)) return null;
+            var lines = new List<string>();
+            Func<IEnumerable<string>, string> join = l =>
+            {
+                var list = l.ToList();
+                return list.Count <= 1 ? string.Join("", list) : string.Join(", ", list.Take(list.Count - 1)) + " and " + list.Last();
+            };
+            if (own.HasRegions)
+            {
+                var col = Settings.RegionSet(settings.IgnoredRegions);
+                var order = Preference.FullOrder(own.RegionPriority);
+                var keeps = order.Where(r => col.Contains(r) && !own.IgnoredRegions.Contains(r)).ToList();
+                var leaves = order.Where(r => !col.Contains(r) && own.IgnoredRegions.Contains(r)).ToList();
+                var parts = new List<string>();
+                if (keeps.Count > 0) parts.Add("keeps " + join(keeps));
+                if (leaves.Count > 0) parts.Add("leaves out " + join(leaves));
+                if (!Preference.SameOrder(order, Preference.FullOrder(settings.Regions))) parts.Add("has a different region order");
+                lines.Add("Regions: " + (parts.Count == 0 ? "the same as the collection's" : string.Join("; ", parts)));
+            }
+            if (own.Exclude.HasValue)
+            {
+                GameType col = settings.Exclude, mine = own.Exclude.Value;
+                var keeps = GameTypes.All.Where(t => (col & t) != 0 && (mine & t) == 0).Select(t => LowerFirst(GameTypes.Label(t))).ToList();
+                var leaves = GameTypes.All.Where(t => (col & t) == 0 && (mine & t) != 0).Select(t => LowerFirst(GameTypes.Label(t))).ToList();
+                var parts = new List<string>();
+                if (keeps.Count > 0) parts.Add("keeps " + join(keeps));
+                if (leaves.Count > 0) parts.Add("leaves out " + join(leaves));
+                lines.Add("ROM types: " + (parts.Count == 0 ? "the same as the collection's" : string.Join("; ", parts)));
+            }
+            return lines.Count == 0 ? null : "Different from the collection's settings:\n" + string.Join("\n", lines.Select(l => Wrap(l, 90)));
+        }
+
+        // "Betas, alphas..." gives "betas, alphas..." ("BIOS files" stays as it is).
+        static string LowerFirst(string s)
+        {
+            return s.Length > 1 && char.IsLower(s[1]) ? char.ToLower(s[0]) + s.Substring(1) : s;
+        }
+
+        // Breaks a long line at spaces, indenting the lines after the first, so a tip stays a readable width.
+        static string Wrap(string text, int width)
+        {
+            var lines = new List<string>();
+            string line = "";
+            foreach (var word in text.Split(' '))
+            {
+                if (line.Trim().Length > 0 && line.Length + 1 + word.Length > width) { lines.Add(line); line = "      " + word; }
+                else line = line.Length == 0 ? word : line + " " + word;
+            }
+            if (line.Length > 0) lines.Add(line);
+            return string.Join("\n", lines);
         }
 
         // Takes away the system's own regions and ROM types, so it uses the collection's again.
@@ -1286,10 +1403,13 @@ namespace RomCheckOMatic
             SystemOverride own;
             settings.SystemOverrides().TryGetValue(sys.Dat.Name, out own);
             bool has = own != null && own.Exclude.HasValue;
-            using (var d = new GameTypesForm(has ? own.Exclude.Value : settings.Exclude, sys.FolderName, has))
+            using (var d = new GameTypesForm(has ? own.Exclude.Value : settings.Exclude, sys.FolderName, has, settings.Exclude))
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
-                settings.SetSystemTypes(sys.Dat.Name, d.UseCollection ? (GameType?)null : d.Exclude);
+                // The same as the collection's: no override is kept.
+                bool same = !d.UseCollection && d.Exclude == settings.Exclude;
+                settings.SetSystemTypes(sys.Dat.Name, d.UseCollection || same ? (GameType?)null : d.Exclude);
+                if (same && has) statusLabel.Text = sys.FolderName + "'s ROM types are the same as the collection's, so it no longer has a ROM type override";
             }
             var unused = Rescan(new[] { sys.Folder });
         }
@@ -1425,7 +1545,8 @@ namespace RomCheckOMatic
             return finished;
         }
 
-        async Task Rescan(IEnumerable<string> folders)
+        // Checks these systems again. report: show the progress, as a scan does (Scan Selected). True if it finished.
+        async Task<bool> Rescan(IEnumerable<string> folders, bool report = false)
         {
             var list = folders.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             SetBusy(true);
@@ -1435,9 +1556,15 @@ namespace RomCheckOMatic
             opts.Cues = cues;
             var manual = settings.DatMap();
             var idx = index;
+            var progressShown = new Progress<string[]>(p => Progress(p[0], int.Parse(p[1]), int.Parse(p[2])));
+            bool finished = false;
             try
             {
-                var fresh = await Task.Run(() => list.Select(f => Scanner.ScanSystem(f, idx, manual, opts, null, ct)).ToList(), ct);
+                var fresh = await Task.Run(() => list.Select((f, n) => Scanner.ScanSystem(f, idx, manual, opts, !report ? null : (Action<string, int, int>)((name, done, total) =>
+                    ((IProgress<string[]>)progressShown).Report(new[] {
+                        "Scanning " + name + " (" + (n + 1) + " of " + list.Count + "): " + done + " of " + total + " files",
+                        (n * 1000 + (total == 0 ? 1000 : done * 1000 / total)).ToString(CultureInfo.InvariantCulture),
+                        (list.Count * 1000).ToString(CultureInfo.InvariantCulture) })), ct)).ToList(), ct);
                 foreach (var r in fresh)
                 {
                     r.Key = SavedResults.SystemKey(r, opts);
@@ -1457,9 +1584,11 @@ namespace RomCheckOMatic
                 // The saved results too, unless the folders or DATs have changed since the full scan.
                 if (resultsKey != null && resultsKey != ResultsKey()) resultsKey = null;
                 await SaveResults();
+                finished = true;
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) { if (report) statusLabel.Text = "Scan stopped"; }
             finally { SetBusy(false); RefreshAll(); }
+            return finished;
         }
 
         // ------------------------------------------------------------ saved results (the last scan, shown when the app opens)
@@ -1507,7 +1636,7 @@ namespace RomCheckOMatic
             });
             if (!fits)
             {
-                statusLabel.Text = "The folders, DAT files or settings have changed since the last scan. Press Scan to check your set.";
+                statusLabel.Text = "The folders, DAT files or settings have changed since the last scan. Press Scan All to check your set.";
                 return;
             }
             results.Clear();
@@ -1517,7 +1646,7 @@ namespace RomCheckOMatic
             resultsScannedAt = scan.ScannedAt;
             RefreshAll();
             statusLabel.Text = "Showing the last scan, from " + scan.ScannedAt.ToString("d MMM yyyy 'at' HH:mm", CultureInfo.CurrentCulture) +
-                               ". Press Scan to check again.";
+                               ". Press Scan All to check again.";
         }
 
         // Before changing any files while the saved results are on show: scans again, so the app acts on what's
@@ -1525,15 +1654,15 @@ namespace RomCheckOMatic
         async Task<bool> ScanIfSaved()
         {
             if (!showingSaved) return true;
-            var sys = SelectedSystem();
-            string folder = sys != null ? sys.Folder : null;
+            var folders = SelectedSystems().Select(s => s.Folder).ToList();
             if (!await ScanAsync()) return false;
-            if (folder != null)
-                foreach (ListViewItem item in systemList.Items)
-                {
-                    var s = item.Tag as SystemResult;
-                    if (s != null && SamePath(s.Folder, folder)) { item.Selected = true; item.EnsureVisible(); break; }
-                }
+            if (folders.Count > 0)
+            {
+                systemList.SelectedItems.Clear();
+                SelectSystems(folders);
+                if (systemList.SelectedItems.Count == 0 && systemList.Items.Count > 0) systemList.Items[0].Selected = true;
+                RefreshRows();
+            }
             return true;
         }
 
@@ -1574,16 +1703,73 @@ namespace RomCheckOMatic
 
         // ------------------------------------------------------------ showing results
 
-        SystemResult SelectedSystem()
+        // The systems picked in the list (none when "All systems" is picked, or nothing is).
+        List<SystemResult> SelectedSystems()
         {
-            if (systemList.SelectedItems.Count == 0) return null;
-            return systemList.SelectedItems[0].Tag as SystemResult;
+            return systemList.SelectedItems.Cast<ListViewItem>().Select(i => i.Tag as SystemResult).Where(s => s != null).ToList();
         }
 
+        // The one system picked, or null when it's "All systems", several systems or nothing.
+        SystemResult SelectedSystem()
+        {
+            var picked = SelectedSystems();
+            return picked.Count == 1 ? picked[0] : null;
+        }
+
+        bool AllSystemsSelected()
+        {
+            return systemList.SelectedItems.Cast<ListViewItem>().Any(i => i.Tag == null);
+        }
+
+        // What the lists and buttons work on: the picked systems, or all of them.
         List<SystemResult> Scope()
         {
-            var sys = SelectedSystem();
-            return sys != null ? new List<SystemResult> { sys } : results.ToList();
+            var picked = SelectedSystems();
+            return picked.Count > 0 ? picked : results.ToList();
+        }
+
+        void SelectSystems(IEnumerable<string> folders)
+        {
+            var wanted = new HashSet<string>(folders.Select(f => f.TrimEnd('\\')), StringComparer.OrdinalIgnoreCase);
+            ListViewItem first = null;
+            foreach (ListViewItem item in systemList.Items)
+            {
+                var s = item.Tag as SystemResult;
+                if (s == null || !wanted.Contains(s.Folder.TrimEnd('\\'))) continue;
+                item.Selected = true;
+                if (first == null) first = item;
+            }
+            if (first != null) first.EnsureVisible();
+        }
+
+        // Scan All with "All systems" picked (or before the first scan), Scan Selected with systems
+        // picked, and greyed out with nothing picked. Stop while scanning.
+        void UpdateScanButton()
+        {
+            if (busy) { scanButton.Text = "Stop"; scanButton.Enabled = true; return; }
+            int n = SelectedSystems().Count;
+            bool all = systemList.Items.Count == 0 || AllSystemsSelected();
+            scanButton.Text = all ? "Scan All" : "Scan Selected";
+            scanButton.Enabled = all || n > 0;
+        }
+
+        void ScanButtonClicked()
+        {
+            if (busy) { if (cts != null) cts.Cancel(); return; }
+            if (systemList.Items.Count == 0 || AllSystemsSelected()) { Scan(); return; }
+            var picked = SelectedSystems();
+            if (picked.Count > 0) ScanSelected(picked);
+        }
+
+        // Scans just the picked systems again, keeping the rest of the results as they are.
+        async void ScanSelected(List<SystemResult> picked)
+        {
+            if (busy) return;
+            if (index == null || !SamePath(index.Root, datBox.Text)) { await ScanAsync(); return; }   // the DAT folder changed: everything needs checking
+            var folders = picked.Select(s => s.Folder).ToList();
+            var sw = Stopwatch.StartNew();
+            if (await Rescan(folders, true))
+                statusLabel.Text = "Scanned " + Count(folders.Count, "selected system") + " in " + sw.Elapsed.TotalSeconds.ToString("0.0") + "s";
         }
 
         List<FileResult> ScopeFiles(Func<FileResult, bool> pick)
@@ -1597,10 +1783,15 @@ namespace RomCheckOMatic
             RefreshRows();
         }
 
+        bool filling;   // the system list is being filled again: its selection changes don't count
+
         void RefreshSystems()
         {
-            var selected = SelectedSystem();
-            string selectedFolder = selected != null ? selected.Folder : null;
+            var selectedFolders = SelectedSystems().Select(s => s.Folder).ToList();
+            // "All systems" is picked to start with, and after a refresh that loses the picked systems (such as a
+            // renamed folder). If nothing was picked, nothing stays picked.
+            bool pickAll = systemList.Items.Count == 0 || AllSystemsSelected() || selectedFolders.Count > 0;
+            filling = true;
             systemList.BeginUpdate();
             systemList.Items.Clear();
             if (results.Count > 0)
@@ -1634,10 +1825,13 @@ namespace RomCheckOMatic
                 }
                 item.Tag = s;
                 systemList.Items.Add(item);
-                if (selectedFolder != null && SamePath(s.Folder, selectedFolder)) item.Selected = true;
             }
+            if (selectedFolders.Count > 0) SelectSystems(selectedFolders);
+            if (pickAll && systemList.SelectedItems.Count == 0 && systemList.Items.Count > 0) systemList.Items[0].Selected = true;
             systemList.EndUpdate();
+            filling = false;
             if (settings.AutoFitColumns) FitSystemColumns();
+            UpdateScanButton();
         }
 
         // Each count is green when it's 0 and red when it isn't. Have goes with Missing, and the system's
@@ -1728,10 +1922,12 @@ namespace RomCheckOMatic
 
         void UpdateButtons()
         {
+            UpdateScanButton();
             if (busy) return;
             int fix = ScopeFiles(f => f.IsFixable && f.CanChange).Count;
             var del = ScopeFiles(f => f.IsUnneeded && f.CanChange);
-            string where = SelectedSystem() != null ? " in This System" : "";
+            int picked = SelectedSystems().Count;
+            string where = picked == 1 ? " in This System" : picked > 1 ? " in Selected Systems" : "";
             fixButton.Text = "Fix Wrong Names" + where + " (" + fix.ToString("N0") + ")";
             deleteButton.Text = "Delete Unneeded" + where + " (" + del.Count.ToString("N0") + (del.Count > 0 ? ", " + Naming.Size(del.Sum(f => f.UnneededSize)) : "") + ")";
             fixButton.Enabled = fix > 0;
@@ -2393,7 +2589,7 @@ namespace RomCheckOMatic
         // With all systems selected: one report in each system's own folder.
         void SaveReportPerSystem(string fileName)
         {
-            var systems = results.Where(s => s.Error == null && (Directory.Exists(s.Folder) || s.IsPack)).ToList();
+            var systems = Scope().Where(s => s.Error == null && (Directory.Exists(s.Folder) || s.IsPack)).ToList();
             if (systems.Count == 0) return;
             string msg = "Save a report in each of the " + Count(systems.Count, "system folder") + ", named:\n\n" + fileName +
                          "\n\nEach system's older reports are deleted, so only the newest is kept. Folders with no matching DAT are skipped.";
@@ -2501,8 +2697,9 @@ namespace RomCheckOMatic
         public string Order, Ignored;
         public bool UseCollection;   // the system's own regions were removed: it uses the collection's again
 
-        // system: set the regions for this system only (own: it already has its own).
-        public RegionForm(string order, string ignored, string system = null, bool own = false)
+        // system: set the regions for this system only (own: it already has its own). collectionOrder and
+        // collectionIgnored: the collection's regions, so the ones this system has differently can be marked.
+        public RegionForm(string order, string ignored, string system = null, bool own = false, string collectionOrder = null, string collectionIgnored = null)
         {
             Text = system == null ? "Regions" : "Region Overrides for " + system;
             Font = new Font("Segoe UI", 9f);
@@ -2524,10 +2721,47 @@ namespace RomCheckOMatic
             };
 
             // Saved order first, then any other regions No-Intro uses.
-            var items = Preference.ParseList(order);
-            foreach (var r in Preference.AllRegions()) if (!items.Contains(r, StringComparer.OrdinalIgnoreCase)) items.Add(r);
+            var items = Preference.FullOrder(order);
             var list = new TickList(items, Settings.RegionSet(ignored)) { Dock = DockStyle.Fill };
-            Tips.Set(list, "Tick a region to keep its ROMs, untick it to leave out ROMs released only there.\nThe order sets which version 1G1R keeps.");
+            const string listTip = "Tick a region to keep its ROMs, untick it to leave out ROMs released only there.\nThe order sets which version 1G1R keeps.";
+            Tips.Set(list, listTip);
+
+            // A system's own regions: the ones ticked differently from the collection's are marked "(Overridden)",
+            // and a line under the list says if the order differs, or if it's all the same as the collection's.
+            var note = new Label { Dock = DockStyle.Bottom, AutoSize = true, MaximumSize = new Size(520, 0), Padding = new Padding(10, 6, 10, 0), Visible = false };
+            if (system != null && collectionOrder != null)
+            {
+                var colOrder = Preference.FullOrder(collectionOrder);
+                var colIgnored = Settings.RegionSet(collectionIgnored ?? "");
+                list.Differs = r => colIgnored.Contains(r) != list.Unticked.Contains(r);
+                Action update = () =>
+                {
+                    bool ticksDiffer = list.Items.Cast<string>().Any(list.Differs);
+                    bool orderDiffers = !Preference.SameOrder(list.Items.Cast<string>(), colOrder);
+                    note.Visible = true;
+                    note.Tag = orderDiffers ? "accent" : "gray";
+                    note.Text = orderDiffers ? "The order is different from the collection's (it decides which version 1G1R keeps)."
+                              : ticksDiffer ? "The order is the same as the collection's."
+                              : "Same as the collection's regions. OK removes this system's region override.";
+                    note.ForeColor = orderDiffers ? Theme.Current.Accent : Theme.Current.Gray;
+                };
+                list.Changed += (s, e) => update();
+                update();
+                // Hovering over a marked region says what the collection does with it.
+                int tipRow = -1;
+                list.MouseMove += (s, e) =>
+                {
+                    int i = list.IndexFromPoint(e.Location);
+                    if (i == tipRow) return;
+                    tipRow = i;
+                    string r = i >= 0 && i < list.Items.Count ? (string)list.Items[i] : null;
+                    Tips.Set(list, r != null && list.Differs(r)
+                        ? "The collection " + (colIgnored.Contains(r) ? "leaves out " + r + " ROMs" : "keeps " + r + " ROMs") +
+                          "; this system " + (list.Unticked.Contains(r) ? "leaves them out." : "keeps them.")
+                        : listTip);
+                };
+                list.Changed += (s, e) => tipRow = -1;
+            }
 
             var side = new FlowLayoutPanel { Dock = DockStyle.Right, FlowDirection = FlowDirection.TopDown, AutoSize = true, Padding = new Padding(6, 0, 8, 0) };
             Func<string, EventHandler, Button> btn = (t, h) => { var b = new Button { Text = t, Width = 120, Height = 30 }; b.Click += h; side.Controls.Add(b); return b; };
@@ -2558,6 +2792,7 @@ namespace RomCheckOMatic
             Controls.Add(list);
             Controls.Add(side);
             Controls.Add(help);
+            Controls.Add(note);
             Controls.Add(buttons);
             list.BringToFront();
             AcceptButton = ok;
@@ -2570,6 +2805,9 @@ namespace RomCheckOMatic
     class TickList : ListBox
     {
         public readonly HashSet<string> Unticked;
+        public Func<string, bool> Differs;   // marks a region "(Overridden)": a system ticks it differently from the collection
+        public event EventHandler Changed;   // a region ticked, unticked or moved
+        void OnChanged() { var h = Changed; if (h != null) h(this, EventArgs.Empty); }
         int hover = -1;
 
         public TickList(IEnumerable<string> items, HashSet<string> unticked)
@@ -2626,15 +2864,17 @@ namespace RomCheckOMatic
             string r = (string)Items[i];
             if (!Unticked.Remove(r)) Unticked.Add(r);
             Invalidate(GetItemRectangle(i));
+            OnChanged();
         }
 
-        public void TickAll() { Unticked.Clear(); Invalidate(); }
+        public void TickAll() { Unticked.Clear(); Invalidate(); OnChanged(); }
 
         public void Reset(List<string> regions)
         {
             Items.Clear();
             Unticked.Clear();
             foreach (var r in regions) Items.Add(r);
+            OnChanged();
         }
 
         public void Move(int by)
@@ -2645,6 +2885,7 @@ namespace RomCheckOMatic
             Items.RemoveAt(i);
             Items.Insert(j, item);
             SelectedIndex = j;
+            OnChanged();
         }
 
         protected override void OnDrawItem(DrawItemEventArgs e)
@@ -2663,8 +2904,10 @@ namespace RomCheckOMatic
                 var box = BoxRect(e.Bounds);
                 Theme.DrawTick(g, box, ticked, e.Index == hover, true, DeviceDpi / 96f);
                 var text = new Rectangle(box.Right + 8, e.Bounds.Top, e.Bounds.Width - box.Right - 8, e.Bounds.Height);
-                Color colour = ticked ? (selected && p.Dark ? Color.White : p.Text) : p.Gray;
-                TextRenderer.DrawText(g, ticked ? r : r + "  (left out)", Font, text, colour,
+                bool differs = Differs != null && Differs(r);
+                Color colour = differs ? (selected && p.Dark ? Color.White : p.Accent)
+                             : ticked ? (selected && p.Dark ? Color.White : p.Text) : p.Gray;
+                TextRenderer.DrawText(g, r + (ticked ? "" : "  (left out)") + (differs ? "  (Overridden)" : ""), Font, text, colour,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix |
                     TextFormatFlags.PreserveGraphicsTranslateTransform);   // the buffer is offset to the row
                 buffer.Render(e.Graphics);

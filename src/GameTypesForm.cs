@@ -29,8 +29,9 @@ namespace RomCheckOMatic
             }
         }
 
-        // system: set the ROM types for this system only (own: it already has its own).
-        public GameTypesForm(GameType exclude, string system = null, bool own = false)
+        // system: set the ROM types for this system only (own: it already has its own). collectionExclude: the
+        // collection's ROM types, so the ones this system has differently can be marked.
+        public GameTypesForm(GameType exclude, string system = null, bool own = false, GameType? collectionExclude = null)
         {
             Text = system == null ? "ROM Types" : "ROM Type Overrides for " + system;
             Font = new Font("Segoe UI", 9f);
@@ -73,6 +74,44 @@ namespace RomCheckOMatic
             };
             layout.Controls.Add(note, 0, row++);
             layout.SetColumnSpan(note, 2);
+
+            // A system's own ROM types: the ones ticked differently from the collection's are marked "(Overridden)",
+            // with a tip saying what the collection does, and a line says when it's all the same as the collection's.
+            if (system != null && collectionExclude.HasValue)
+            {
+                var same = new Label
+                {
+                    AutoSize = true, MaximumSize = new Size(520, 0), Tag = "gray", Margin = new Padding(3, 0, 3, 6),
+                    Text = "Same as the collection's ROM types. OK removes this system's ROM type override."
+                };
+                layout.Controls.Add(same, 0, row++);
+                layout.SetColumnSpan(same, 2);
+                GameType col = collectionExclude.Value;
+                AutoSizeMode = AutoSizeMode.GrowOnly;   // so the buttons don't jump about as marks come and go
+                Action mark = () =>
+                {
+                    bool any = false;
+                    foreach (var kv in boxes)
+                    {
+                        var box = kv.Value;
+                        bool colKeeps = (col & kv.Key) == 0;
+                        bool differs = colKeeps != box.Checked;
+                        any |= differs;
+                        string label = GameTypes.Label(kv.Key);
+                        box.Text = label + (differs ? "  (Overridden)" : "");
+                        box.Tag = differs ? "accent" : null;
+                        box.ForeColor = differs ? Theme.Current.Accent : Theme.Current.Text;
+                        box.Invalidate();
+                        string what = label.Length > 1 && char.IsLower(label[1]) ? char.ToLower(label[0]) + label.Substring(1) : label;
+                        Tips.Set(box, "Ticked: keep " + what + ".\nUnticked: they're listed as unneeded, and don't count as missing." +
+                                      (differs ? "\n\nThe collection " + (colKeeps ? "keeps" : "leaves out") + " " + what +
+                                                 "; this system " + (box.Checked ? "keeps them." : "leaves them out.") : ""));
+                    }
+                    same.Visible = !any;
+                };
+                foreach (var b in boxes.Values) b.CheckedChanged += (s, e) => mark();
+                mark();
+            }
 
             var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill, Margin = new Padding(0, 6, 0, 0) };
             var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, AutoSize = true, MinimumSize = new Size(80, 0) };

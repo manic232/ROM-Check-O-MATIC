@@ -227,7 +227,7 @@ namespace RomCheckOMatic
                 bool hover = b.Enabled && b.ClientRectangle.Contains(b.PointToClient(Cursor.Position));
                 DrawTick(g, box, b.Checked, hover, b.Enabled, scale);
                 var text = new Rectangle(box.Right + (int)(5 * scale), 0, b.ClientSize.Width - box.Right - (int)(5 * scale), b.ClientSize.Height);
-                TextRenderer.DrawText(g, b.Text, b.Font, text, b.Enabled ? p.Text : p.Gray,
+                TextRenderer.DrawText(g, b.Text, b.Font, text, !b.Enabled ? p.Gray : "accent".Equals(b.Tag) ? p.Accent : p.Text,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             };
         }
@@ -387,14 +387,14 @@ namespace RomCheckOMatic
             {
                 var b = (CheckBox)c;
                 b.FlatStyle = FlatStyle.Standard;
-                b.ForeColor = p.Text;
+                b.ForeColor = "accent".Equals(b.Tag) ? p.Accent : p.Text;
                 b.BackColor = p.Back;
                 DarkTick(b);
                 b.Invalidate();
             }
             else if (c is Label)
             {
-                c.ForeColor = "gray".Equals(c.Tag) ? p.Gray : p.Text;
+                c.ForeColor = "gray".Equals(c.Tag) ? p.Gray : "accent".Equals(c.Tag) ? p.Accent : p.Text;
                 c.BackColor = Color.Transparent;
             }
             else if (c is ProgressBar) { }

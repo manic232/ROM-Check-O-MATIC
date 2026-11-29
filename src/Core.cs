@@ -403,6 +403,19 @@ namespace RomCheckOMatic
             return first.Concat(UsedRegions.Where(r => !first.Contains(r, StringComparer.OrdinalIgnoreCase)).OrderBy(r => r)).ToList();
         }
 
+        // A saved region order as the Regions window lists it: the saved order, then every other region.
+        public static List<string> FullOrder(string list)
+        {
+            var items = ParseList(list);
+            foreach (var r in AllRegions()) if (!items.Contains(r, StringComparer.OrdinalIgnoreCase)) items.Add(r);
+            return items;
+        }
+
+        public static bool SameOrder(IEnumerable<string> a, IEnumerable<string> b)
+        {
+            return a.SequenceEqual(b, StringComparer.OrdinalIgnoreCase);
+        }
+
         // The regions a game was released in, from its first region tag: "(USA, Brazil)" gives USA and Brazil.
         public static List<string> RegionsOf(string name)
         {
